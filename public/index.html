@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>멀티 더빙</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;max-width:760px;margin:0 auto;padding:16px}
+input,button{font-size:16px;padding:10px;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
+button{background:#4f46e5;border:0;cursor:pointer}
+.card{background:#1b1b1b;padding:14px;border-radius:12px;margin:12px 0}
+#stage{position:relative;aspect-ratio:16/9;background:#000;display:none}
+#stage iframe{width:100%;height:100%}
+#shield{position:absolute;inset:0;display:none}
+#sub{position:absolute;left:0;right:0;bottom:8%;text-align:center;font-weight:700;font-size:20px;pointer-events:none}
+#sub span{background:rgba(0,0,0,.75);padding:4px 12px;border-radius:8px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0;align-items:center}.row input.f{flex:1}
+</style></head><body>
+<h2>🎙️ 멀티 더빙</h2>
+<div id="stage"><div id="player"></div><div id="shield"></div><div id="sub"></div></div>
+<div id="ui"></div>
+<script src="/socket.io/socket.io.js"></script>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+const socket = io();
+let rows = [{ start: 0, end: 0, speaker: '' }], S = null, player = null, ytReady = false, loadedVid = null, busy = false, fired = [], audios = [], loop = null;
+window.onYouTubeIframeAPIReady = () => { ytReady = true; ensurePlayer(); };
+
+function ensurePlayer() {
+  if (!ytReady || !S || !S.videoId || loadedVid === S.videoId) return;
+  loadedVid = S.videoId;
+  document.getElementById('stage').style.display = 'block';
+  if (player) { player.cueVideoById(S.videoId); return; }
+  player = new YT.Player('player', { videoId: S.videoId, width: '100%', height: '100%',
+    playerVars: { controls: 1, disablekb: 1, rel: 0, playsinline: 1, modestbranding: 1 } });
+}
+socket.on('err', (m) => alert(m));
+socket.on('state', (st) => { S = st; ensurePlayer(); if (!busy) render(); });
+
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const $ = (h) => { document.getElementById('ui').innerHTML = h; };
+
+function render() {
+  if (!S) {
+    $(`<div class="card"><h3>입장</h3>
+      <div class="row"><input class="f" id="nick" placeholder="닉네임" maxlength="12"></div>
+      <div class="row"><button onclick="createRoom()">방 만들기</button>
+      <input id="code" placeholder="방 코드" style="width:120px"><button onclick="joinRoom()">입장</button></div></div>`);
+    return;
+  }
+  document.getElementById('shield').style.display = S.phase === 'lobby' ? 'none' : 'block';
+  const isHost = S.hostId === S.me;
+  const plist = S.players.map((p) => `${esc(p.nick)}${p.id === S.hostId ? ' 👑' : ''}${p.done ? ' ✅' : ''}`).join(', ');
+  let h = `<div class="card">방 코드: <b>${S.code}</b> · 플레이어(${S.players.length}/3): ${plist}</div>`;
+  if (S.phase === 'lobby') {
+    if (isHost) {
+      h += `<div class="card"><h3>1. 유튜브 링크</h3><div class="row"><input class="f" id="url" placeholder="https://youtu.be/..."><button onclick="setVideo()">영상 불러오기</button></div></div>
+      <div class="card"><h3>2. 대사 구간 입력</h3>
+      <p style="font-size:14px;color:#aaa">위 영상을 재생하다가 [현재]를 누르면 현재 시간(초)이 입력돼요. 인물 칸에는 이름(예: 뽀로로)을 적고, 같은 이름은 같은 인물로 묶여요. 인물 수는 플레이어 수 이상이어야 해요.</p>
+      ${rows.map((r, k) => `<div class="row">
+      <input type="number" step="0.1" value="${r.start}" style="width:80px" onchange="rows[${k}].start=+this.value">
+      <button onclick="stamp(${k},'start')">현재</button>
+      <input type="number" step="0.1" value="${r.end}" style="width:80px" onchange="rows[${k}].end=+this.value">
+      <button onclick="stamp(${k},'end')">현재</button>
+      <input value="${esc(r.speaker)}" style="width:110px" placeholder="인물" onchange="rows[${k}].speaker=this.value">
+      <button onclick="rows.splice(${k},1);render()">삭제</button></div>`).join('')}
+      <div class="row"><button onclick="rows.push({start:0,end:0,speaker:''});render()">+ 구간 추가</button></div></div>
+      <div class="card"><button onclick="startGame()">3. 시작 (랜덤 배정)</button></div>`;
+    } else h += `<div class="card">방장이 영상을 준비하는 중이에요...</div>`;
+  } else if (S.phase === 'record') {
+    const mine = S.segments.map((s, i) => ({ ...s, i })).filter((s) => s.mine);
+    const chars = [...new Set(mine.map((s) => s.speaker))].join(', ');
+    h += `<div class="card"><h3>내 역할: ${esc(chars)} (${mine.length}구간)</h3>`;
+    if (!S.listened) h += `<p>녹음 전에 내 파트를 <b>딱 1회</b> 들을 수 있어요. 다른 사람 녹음은 모두 끝날 때까지 들을 수 없어요.</p><button onclick="listenOnce()">내 파트 원본 듣기 (1회)</button>`;
+    else h += mine.map((s) => `<div class="row">구간 ${s.i + 1} (${s.start}~${s.end}초) ${s.uploaded ? '✅ 완료' : `<button onclick="rec(${s.i})">🔴 녹음</button>`}</div>`).join('') + (mine.every((s) => s.uploaded) ? '<p>내 녹음 끝! 다른 플레이어를 기다리는 중...</p>' : '');
+    h += `</div>`;
+  } else {
+    h += `<div class="card"><h3>🎬 최종본</h3><button onclick="playFinal()">▶ 재생</button></div>`;
+  }
+  $(h);
+}
+const nick = () => document.getElementById('nick').value;
+function createRoom() { socket.emit('create', { nick: nick() }, () => {}); }
+function joinRoom() { socket.emit('join', { code: document.getElementById('code').value, nick: nick() }, (r) => { if (!r.ok) alert(r.msg); }); }
+function setVideo() { socket.emit('setVideo', { url: document.getElementById('url').value }); }
+function stamp(k, f) { if (!player) return alert('먼저 영상을 불러오세요.'); rows[k][f] = +player.getCurrentTime().toFixed(1); render(); }
+function startGame() { socket.emit('setSegments', { segments: rows }); socket.emit('start'); }
+
+function playRange(start, end, muted) {
+  return new Promise((res) => {
+    muted ? player.mute() : player.unMute();
+    player.seekTo(start, true); player.playVideo();
+    const t = setInterval(() => { if (player.getCurrentTime() >= end) { clearInterval(t); player.pauseVideo(); res(); } }, 50);
+  });
+}
+function listenOnce() {
+  socket.emit('listenStart', null, async (r) => {
+    if (!r.ok) return alert(r.msg || '청취할 수 없어요.');
+    busy = true;
+    document.getElementById('ui').innerHTML = '<div class="card">원본을 재생 중이에요. 집중해서 들어보세요!</div>';
+    for (const s of S.segments.filter((x) => x.mine)) await playRange(s.start, s.end, false);
+    busy = false; render();
+  });
+}
+async function rec(i) {
+  const s = S.segments[i];
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) { return alert('마이크 권한이 필요해요.'); }
+  busy = true;
+  document.getElementById('ui').innerHTML = '<div class="card">🔴 녹음 중... 영상은 음소거예요. 화면을 보며 대사를 해보세요!</div>';
+  const mr = new MediaRecorder(stream); const chunks = [];
+  mr.ondataavailable = (e) => chunks.push(e.data);
+  const stopped = new Promise((r) => (mr.onstop = r));
+  mr.start();
+  await playRange(Math.max(0, s.start - 0.5), s.end + 0.3, true);
+  mr.stop(); await stopped; stream.getTracks().forEach((t) => t.stop());
+  const blob = new Blob(chunks, { type: mr.mimeType });
+  await fetch(`/upload/${S.code}/${S.me}/${i}`, { method: 'POST', headers: { 'Content-Type': mr.mimeType || 'audio/webm' }, body: blob });
+  busy = false; render();
+}
+function playFinal() {
+  clearInterval(loop);
+  audios.forEach((a) => a && a.pause());
+  audios = S.segments.map((_, i) => new Audio(`/rec/${S.code}/${i}`));
+  fired = S.segments.map(() => false);
+  const sub = document.getElementById('sub');
+  player.mute(); player.seekTo(0, true); player.playVideo();
+  loop = setInterval(() => {
+    const t = player.getCurrentTime(); let cur = null;
+    S.segments.forEach((s, i) => {
+      if (!fired[i] && t >= s.start - 0.5 && t < s.end) { fired[i] = true; audios[i].currentTime = 0; audios[i].play(); }
+      if (t >= s.start && t < s.end) cur = s;
+    });
+    sub.innerHTML = cur ? `<span>${esc(cur.nick)}</span>` : '';
+    if (player.getPlayerState() === 0) clearInterval(loop);
+  }, 50);
+}
+render();
+</script></body></html>
