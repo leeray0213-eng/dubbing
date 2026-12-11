@@ -21,7 +21,7 @@ button{background:#4f46e5;border:0;cursor:pointer}
 <script>
 const socket = io();
 let rows = [{ start: 0, end: 0, speaker: '' }], S = null, player = null, ytReady = false, loadedVid = null, busy = false, fired = [], audios = [], loop = null;
-window.onYouTubeIframeAPIReady = () => { ytReady = true; ensurePlayer(); };
+setInterval(() => { if (window.YT && YT.Player) { ytReady = true; ensurePlayer(); } }, 500);
 
 function ensurePlayer() {
   if (!ytReady || !S || !S.videoId || loadedVid === S.videoId) return;
